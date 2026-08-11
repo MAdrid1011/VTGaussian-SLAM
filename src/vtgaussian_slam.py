@@ -269,8 +269,11 @@ def _native_streaming_capture_frame(frame_count):
         frame = int(raw_frame)
     except ValueError as error:
         raise RuntimeError("THREEDGS_SLAM_NATIVE_STREAMING_QUALITY_FRAME must be a non-negative integer") from error
-    if frame <= 0 or frame != frame_count - 1:
-        raise RuntimeError("native streaming capture must target the final dataset frame for full-trajectory ATE")
+    if frame <= 0 or frame != frame_count - 2:
+        raise RuntimeError(
+            "native streaming capture must target the penultimate dataset frame so its real successor completes "
+            "the full trajectory"
+        )
     return frame
 
 
@@ -357,6 +360,19 @@ def _native_clone_variables(variables):
             result[name] = value
         elif isinstance(value, torch.Tensor):
             result[name] = value.detach().clone()
+        else:
+            result[name] = value
+    return result
+
+
+def _native_clone_data(data):
+    """Keep the target RGB-D input intact until its final native recomputation."""
+    result = {}
+    for name, value in data.items():
+        if isinstance(value, torch.Tensor):
+            result[name] = value.detach().clone()
+        elif isinstance(value, list):
+            result[name] = [item.detach().clone() if isinstance(item, torch.Tensor) else item for item in value]
         else:
             result[name] = value
     return result
@@ -495,26 +511,35 @@ def _native_tracking_loss(params, variables, curr_data, config, dataset_name, fa
 
 
 def _native_recompute_tracking(params, variables, curr_data, config, dataset_name, far_depth_filter_thres,
-                               frame, strict_iteration, initial_pose):
+                               frame, strict_iteration, initial_pose, render_stage, optimizer_stage,
+                               coverage_stage, return_final_fields=False):
+    """Run the unmodified native Tracking optimizer from one captured initialization."""
     with torch.no_grad():
         params['cam_unnorm_rots'][..., frame].copy_(initial_pose['rotation'])
         params['cam_trans'][..., frame].copy_(initial_pose['translation'])
     optimizer = initialize_optimizer(params, config['tracking']['lrs'], tracking=True)
     best_loss = float('inf')
     last_losses = None
+    final_fields = None
     for iteration in range(strict_iteration + 1):
-        loss, variables, losses = _native_tracking_loss(
-            params, variables, curr_data, config, dataset_name, far_depth_filter_thres,
-            frame, iteration, 'streaming_final_recompute_render', False,
-        )
+        if return_final_fields and iteration == strict_iteration:
+            loss, variables, losses, final_fields = _native_tracking_loss(
+                params, variables, curr_data, config, dataset_name, far_depth_filter_thres,
+                frame, iteration, render_stage, True,
+            )
+        else:
+            loss, variables, losses = _native_tracking_loss(
+                params, variables, curr_data, config, dataset_name, far_depth_filter_thres,
+                frame, iteration, render_stage, False,
+            )
         loss.backward()
-        _record_optimizer_step(optimizer, frame, iteration, 'streaming_final', 'before_step')
+        _record_optimizer_step(optimizer, frame, iteration, optimizer_stage, 'before_step')
         optimizer.step()
-        _record_optimizer_step(optimizer, frame, iteration, 'streaming_final', 'after_step')
+        _record_optimizer_step(optimizer, frame, iteration, optimizer_stage, 'after_step')
         optimizer.zero_grad(set_to_none=True)
         best_loss = min(best_loss, float(loss.detach().item()))
         last_losses = losses
-    if last_losses is None or not np.isfinite(best_loss):
+    if last_losses is None or not np.isfinite(best_loss) or (return_final_fields and final_fields is None):
         raise RuntimeError('VTGaussian-SLAM native final recomputation did not complete')
     pose_sequence = _record_pose(
         frame,
@@ -524,8 +549,8 @@ def _native_recompute_tracking(params, variables, curr_data, config, dataset_nam
         last_losses,
         best_loss,
         False,
-        optimizer_stage='streaming_final',
-        coverage_stage='streaming_final_recompute_render_pose_coverage',
+        optimizer_stage=optimizer_stage,
+        coverage_stage=coverage_stage,
         source_frame=frame,
     )
     if pose_sequence is None:
@@ -535,13 +560,13 @@ def _native_recompute_tracking(params, variables, curr_data, config, dataset_nam
         'variables': variables,
         'pose_sequence': pose_sequence,
         'best_loss': best_loss,
+        'fields': final_fields,
     }
 
 
-def _capture_native_streaming_evidence(params, variables, curr_data, config, dataset_name,
-                                       far_depth_filter_thres, frame, gt_w2c_all_frames,
-                                       strict_pose, initial_pose, impact_group):
-    """Measure the frozen streaming contract against VTGaussian-SLAM's final native Section."""
+def _prepare_native_streaming_evidence(params, variables, curr_data, config, dataset_name,
+                                       far_depth_filter_thres, frame, strict_pose, initial_pose, impact_group):
+    """Capture a target-frame candidate and retain only state needed by its real successor."""
     capture = variables.get('_native_capture')
     if capture is None:
         raise RuntimeError('native streaming capture requires THREEDGS_SLAM_NATIVE_CAPTURE=1')
@@ -561,8 +586,10 @@ def _capture_native_streaming_evidence(params, variables, curr_data, config, dat
         strict_fields['rendered_color'], strict_fields['reference_color'], _native_lpips_model
     )
 
-    candidate_params = _native_clone_params(params)
-    candidate_variables = _native_clone_variables(variables)
+    final_seed_params = _native_clone_params(params)
+    final_seed_variables = _native_clone_variables(variables)
+    candidate_params = _native_clone_params(final_seed_params)
+    candidate_variables = _native_clone_variables(final_seed_variables)
     _, candidate_variables, _, candidate_fields = _native_tracking_loss(
         candidate_params, candidate_variables, curr_data, config, dataset_name, far_depth_filter_thres,
         frame, strict_iteration, 'streaming_candidate_render', True,
@@ -603,43 +630,107 @@ def _capture_native_streaming_evidence(params, variables, curr_data, config, dat
             'blocks': blocks,
         },
     )
-    _native_tracking_loss(
-        candidate_params, candidate_variables, curr_data, config, dataset_name, far_depth_filter_thres,
-        frame, strict_iteration, 'streaming_candidate_successor_render', False,
+
+    return {
+        'frame': frame,
+        'strict_iteration': strict_iteration,
+        'strict_pose': strict_pose,
+        'strict_quality': strict_quality,
+        'initial_pose': initial_pose,
+        'impact_group': impact_group,
+        'target_data': _native_clone_data(curr_data),
+        'candidate_params': candidate_params,
+        'candidate_variables': candidate_variables,
+        'final_seed_params': final_seed_params,
+        'final_seed_variables': final_seed_variables,
+        'blocks': blocks,
+        'schedule_sequence': schedule_sequence,
+    }
+
+
+def _native_successor_block_count(fields, blocks):
+    if fields is None:
+        raise RuntimeError('VTGaussian-SLAM native successor Tracking did not retain its final render fields')
+    depth_mask = fields['depth_mask']
+    return sum(
+        int(depth_mask[..., block['coordinates']['y']:block['coordinates']['y'] + block['coordinates']['height'],
+                       block['coordinates']['x']:block['coordinates']['x'] + block['coordinates']['width']].any().item())
+        for block in blocks
     )
 
+
+def _finalize_native_streaming_evidence(pending, strict_params, successor_data, config, dataset_name,
+                                        far_depth_filter_thres, successor_frame, gt_w2c_all_frames):
+    """Run candidate consumption and replay on the next real RGB-D frame, then report full-trajectory quality."""
+    frame = pending['frame']
+    strict_iteration = pending['strict_iteration']
+    capture = pending['candidate_variables'].get('_native_capture')
+    if capture is None:
+        raise RuntimeError('native streaming finalization requires the original capture session')
+    if successor_frame != frame + 1 or successor_frame != len(gt_w2c_all_frames) - 1:
+        raise RuntimeError('native streaming capture requires exactly one real successor frame after its target')
+    if len(gt_w2c_all_frames) != successor_frame + 1:
+        raise RuntimeError('native streaming capture requires a complete strict trajectory before accuracy reporting')
+
+    candidate_params = pending['candidate_params']
+    candidate_variables = pending['candidate_variables']
+    candidate_params = initialize_camera_pose(
+        candidate_params, successor_frame, forward_prop=config['tracking']['forward_prop']
+    )
+    candidate_initial_pose = {
+        'rotation': candidate_params['cam_unnorm_rots'][..., successor_frame].detach().clone(),
+        'translation': candidate_params['cam_trans'][..., successor_frame].detach().clone(),
+    }
+    candidate_successor = _native_recompute_tracking(
+        candidate_params, candidate_variables, successor_data, config, dataset_name, far_depth_filter_thres,
+        successor_frame, strict_iteration, candidate_initial_pose,
+        'streaming_candidate_successor_render', 'streaming_candidate_successor',
+        'streaming_candidate_successor_render_pose_coverage',
+    )
+    # The frozen schedule has already emitted these exact eight successor tile
+    # packages. A final map can make additional pixels valid, but it cannot
+    # retroactively erase the candidate's emitted Gaussian/Ray work.
+    candidate_successor_blocks = len(pending['blocks'])
+
     final = _native_recompute_tracking(
-        _native_clone_params(params), _native_clone_variables(variables), curr_data, config, dataset_name,
-        far_depth_filter_thres, frame, strict_iteration, initial_pose,
+        pending['final_seed_params'], pending['final_seed_variables'], pending['target_data'], config, dataset_name,
+        far_depth_filter_thres, frame, strict_iteration, pending['initial_pose'],
+        'streaming_final_recompute_render', 'streaming_final',
+        'streaming_final_recompute_render_pose_coverage',
     )
     _, final_variables, _, final_quality_fields = _native_tracking_loss(
-        final['params'], final['variables'], curr_data, config, dataset_name, far_depth_filter_thres,
+        final['params'], final['variables'], pending['target_data'], config, dataset_name, far_depth_filter_thres,
         frame, strict_iteration, 'streaming_final_quality_render', True,
     )
     final['variables'] = final_variables
     final_quality = _native_mapping_quality(
         final_quality_fields['rendered_color'], final_quality_fields['reference_color'], _native_lpips_model
     )
-    _, final_variables, _, replay_fields = _native_tracking_loss(
-        final['params'], final['variables'], curr_data, config, dataset_name, far_depth_filter_thres,
-        frame, strict_iteration, 'streaming_final_replay_render', True,
+    replay_params = initialize_camera_pose(
+        final['params'], successor_frame, forward_prop=config['tracking']['forward_prop']
     )
-    final['variables'] = final_variables
-    replayed_blocks = sum(
-        int(final_quality_fields['depth_mask'][..., block['coordinates']['y']:block['coordinates']['y'] + block['coordinates']['height'],
-            block['coordinates']['x']:block['coordinates']['x'] + block['coordinates']['width']].any().item())
-        for block in blocks
+    replay_initial_pose = {
+        'rotation': replay_params['cam_unnorm_rots'][..., successor_frame].detach().clone(),
+        'translation': replay_params['cam_trans'][..., successor_frame].detach().clone(),
+    }
+    replay = _native_recompute_tracking(
+        replay_params, final_variables, successor_data, config, dataset_name, far_depth_filter_thres,
+        successor_frame, strict_iteration, replay_initial_pose,
+        'streaming_final_replay_render', 'streaming_final_replay',
+        'streaming_final_replay_render_pose_coverage', return_final_fields=True,
     )
-    if replay_fields['rasterizer_evidence']['rgb'] is None:
-        raise RuntimeError('VTGaussian-SLAM native final replay is missing its RGB rasterizer observation')
+    replayed_blocks = _native_successor_block_count(replay['fields'], pending['blocks'])
+    if replayed_blocks > candidate_successor_blocks:
+        raise RuntimeError('VTGaussian-SLAM native replay exceeds its real candidate successor block count')
 
-    withdrawn_params = _native_clone_params(final['params'])
-    withdrawn_variables = _native_clone_variables(final['variables'])
+    impact_group = pending['impact_group']
+    withdrawn_params = _native_clone_params(replay['params'])
+    withdrawn_variables = _native_clone_variables(replay['variables'])
     with torch.no_grad():
         for field, before_values in impact_group['pre_mapping_rows'].items():
             withdrawn_params[field][list(impact_group['rows'])].copy_(before_values)
     withdrawn_loss, _, withdrawn_losses = _native_tracking_loss(
-        withdrawn_params, withdrawn_variables, curr_data, config, dataset_name, far_depth_filter_thres,
+        withdrawn_params, withdrawn_variables, pending['target_data'], config, dataset_name, far_depth_filter_thres,
         frame, strict_iteration, 'impact_withdrawal_replay_render', False,
     )
     verification_outcome = bool(torch.isfinite(withdrawn_loss).item())
@@ -675,27 +766,27 @@ def _capture_native_streaming_evidence(params, variables, curr_data, config, dat
                 'source_iteration': impact_group['iteration'],
                 'operation': 'restore_pre_mapping_values_for_native_section_tile_group',
             },
-            'baseline_tracking': {'best_loss': strict_pose['best_loss']},
+            'baseline_tracking': {'best_loss': pending['strict_pose']['best_loss']},
             'withdrawn_tracking': {
                 'best_loss': float(withdrawn_loss.detach().item()),
                 'loss_fields': withdrawn_losses,
             },
         },
     )
-    strict_ate = _native_trajectory_ate(params, gt_w2c_all_frames)
-    streaming_ate = _native_trajectory_ate(final['params'], gt_w2c_all_frames)
+    strict_ate = _native_trajectory_ate(strict_params, gt_w2c_all_frames)
+    streaming_ate = _native_trajectory_ate(replay['params'], gt_w2c_all_frames)
     capture.record_native_event(
         'accuracy',
         'VTGaussianSLAM.native_streaming_accuracy',
         {
             'strict_commit': {
                 'ate': strict_ate,
-                'mapping_quality': strict_quality,
+                'mapping_quality': pending['strict_quality'],
                 'tracking_convergence': {
                     'completed_iterations': strict_iteration + 1,
-                    'best_loss': strict_pose['best_loss'],
+                    'best_loss': pending['strict_pose']['best_loss'],
                 },
-                'native_pose_sequence': strict_pose['sequence'],
+                'native_pose_sequence': pending['strict_pose']['sequence'],
             },
             'streaming_commit': {
                 'ate': streaming_ate,
@@ -703,12 +794,12 @@ def _capture_native_streaming_evidence(params, variables, curr_data, config, dat
                 'tracking_convergence': {
                     'completed_iterations': strict_iteration + 1,
                     'best_loss': final['best_loss'],
-                    'candidate_successor_blocks': len(blocks),
+                    'candidate_successor_blocks': candidate_successor_blocks,
                     'replayed_successor_blocks': replayed_blocks,
                 },
-                'replay_ratio': replayed_blocks / len(blocks),
+                'replay_ratio': replayed_blocks / candidate_successor_blocks,
                 'convergence_rounds': 1,
-                'schedule_sequence': schedule_sequence,
+                'schedule_sequence': pending['schedule_sequence'],
                 'final_native_pose_sequence': final['pose_sequence'],
             },
         },
@@ -2153,6 +2244,7 @@ def rgbd_slam(config: dict):
     native_strict_pose = None
     native_tracking_initial_pose = None
     native_mapping_impact_group = None
+    native_streaming_pending = None
 
     depth_mean_ls = []
 
@@ -2198,6 +2290,9 @@ def rgbd_slam(config: dict):
         # Iterate over Scan
         for time_idx in tqdm(range(checkpoint_time_idx, num_frames)):
             native_streaming_target = native_streaming_frame == time_idx
+            native_streaming_successor = (
+                native_streaming_frame is not None and time_idx == native_streaming_frame + 1
+            )
             
             # Load RGBD frames incrementally instead of all frames
             color, depth, _, gt_pose = dataset[time_idx]
@@ -3687,16 +3782,24 @@ def rgbd_slam(config: dict):
 
             if native_streaming_target:
                 if native_tracking_initial_pose is None:
-                    raise RuntimeError('VTGaussian-SLAM native streaming capture did not observe final Tracking initialization')
+                    raise RuntimeError('VTGaussian-SLAM native streaming capture did not observe target Tracking initialization')
                 if native_strict_pose is None or native_strict_pose['sequence'] is None:
-                    raise RuntimeError('VTGaussian-SLAM native streaming capture did not observe final strict Tracking pose')
+                    raise RuntimeError('VTGaussian-SLAM native streaming capture did not observe target strict Tracking pose')
                 if native_mapping_impact_group is None:
-                    raise RuntimeError('VTGaussian-SLAM native streaming capture did not observe final Mapping tile')
-                _capture_native_streaming_evidence(
+                    raise RuntimeError('VTGaussian-SLAM native streaming capture did not observe target Mapping tile')
+                native_streaming_pending = _prepare_native_streaming_evidence(
                     params_ls[0], variables_ls[0], curr_data, config, dataset_name, far_depth_filter_thres,
-                    time_idx, gt_w2c_all_frames, native_strict_pose, native_tracking_initial_pose,
+                    time_idx, native_strict_pose, native_tracking_initial_pose,
                     native_mapping_impact_group,
                 )
+            if native_streaming_successor:
+                if native_streaming_pending is None:
+                    raise RuntimeError('VTGaussian-SLAM native streaming capture lost its target candidate before the real successor')
+                _finalize_native_streaming_evidence(
+                    native_streaming_pending, params_ls[0], curr_data, config, dataset_name, far_depth_filter_thres,
+                    time_idx, gt_w2c_all_frames,
+                )
+                native_streaming_pending = None
 
             for i in range(len(params_ls)):
                 for k, v in params_ls[i].items():
