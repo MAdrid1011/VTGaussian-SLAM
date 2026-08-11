@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 import wandb
+from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
 
 from datasets.gradslam_datasets import (load_dataset_config, ICLDataset, ReplicaDataset, ReplicaV2Dataset, AzureKinectDataset,
                                         ScannetDataset, Ai2thorDataset, Record3DDataset, RealsenseDataset, TUMDataset,
@@ -40,6 +41,678 @@ from visual_odometer import VisualOdometer
 
 import inspect
 import copy
+
+
+_native_lpips_model = None
+
+
+def _capture_session():
+    if os.environ.get("THREEDGS_SLAM_NATIVE_CAPTURE") in (None, "", "0"):
+        return None
+    try:
+        from simulator.instrumentation import capture_session
+    except ModuleNotFoundError as error:
+        raise RuntimeError(
+            "native capture is enabled but simulator is unavailable; add the 3DGS-SLAM repository to PYTHONPATH"
+        ) from error
+    return capture_session("VTGaussian-SLAM")
+
+
+def _capture_section_initialization(params, variables, source):
+    capture = _capture_session()
+    if capture is None:
+        return
+    stable_ids = capture.gaussian_ids("VTGaussianSLAM.section")
+    active = stable_ids.initialize(int(params["means3D"].shape[0]))
+    variables["_native_capture"] = capture
+    variables["_native_gaussian_ids"] = stable_ids
+    variables["_native_stable_gaussian_ids"] = active
+    capture.record_native_event(
+        "structure",
+        source,
+        {
+            "operation": "section_initialize",
+            "before_count": 0,
+            "after_count": int(params["means3D"].shape[0]),
+            "stable_gaussian_ids": active,
+        },
+    )
+
+
+def _compose_capture_metadata(target, sources):
+    captures = [source.get("_native_capture") for source in sources if source.get("_native_capture") is not None]
+    if not captures:
+        return
+    if any(capture is not captures[0] for capture in captures[1:]):
+        raise RuntimeError("VTGaussian-SLAM capture metadata spans multiple native sessions")
+    stable_ids = tuple(
+        identifier
+        for source in sources
+        for identifier in source.get("_native_stable_gaussian_ids", ())
+    )
+    if len(stable_ids) != len(set(stable_ids)):
+        raise RuntimeError("VTGaussian-SLAM concatenated Gaussian rows duplicate a stable ID")
+    target["_native_capture"] = captures[0]
+    target["_native_stable_gaussian_ids"] = stable_ids
+
+
+def _capture_context(params, variables, frame, iteration, stage, source, source_frame=None):
+    capture = variables.get("_native_capture")
+    if capture is None:
+        return None
+    stable_ids = tuple(variables.get("_native_stable_gaussian_ids", ()))
+    if len(stable_ids) != int(params["means3D"].shape[0]):
+        raise RuntimeError("VTGaussian-SLAM stable Gaussian IDs do not match renderer rows")
+    return capture.make_rasterizer_context(
+        stable_ids,
+        frame=frame,
+        iteration=iteration,
+        stage=stage,
+        source=source,
+        source_frame=source_frame,
+    )
+
+
+def _rasterize_with_capture(rasterizer, render_args, params, variables, frame, iteration, stage, source, source_frame=None):
+    capture = variables.get("_native_capture")
+    if capture is None:
+        return rasterizer(**render_args)
+    try:
+        from diff_gaussian_rasterization import set_binning_capture_callback
+    except ImportError as error:
+        raise RuntimeError(
+            "native capture requires the bundled diff-gaussian-rasterization-w-depth-smallerGSradii.git build"
+        ) from error
+    context = _capture_context(params, variables, frame, iteration, stage, source, source_frame)
+    with capture.capture_rasterizer(set_binning_capture_callback, context) as evidence:
+        result = rasterizer(**render_args)
+    if evidence.sequence is None or evidence.payload is None:
+        raise RuntimeError("VTGaussian-SLAM native rasterizer did not emit its binning observation")
+    variables.setdefault("_native_rasterizer_evidence", {})[
+        (frame, iteration, stage, source, source_frame)
+    ] = {"sequence": evidence.sequence, "payload": evidence.payload}
+    return result
+
+
+def _record_loss_mask(variables, frame, iteration, stage, valid_pixel_mask, source_frame=None):
+    capture = variables.get("_native_capture")
+    if capture is None:
+        return
+    payload = {
+        "frame": frame,
+        "iteration": iteration,
+        "stage": stage,
+        "valid_pixel_mask": valid_pixel_mask,
+    }
+    if source_frame is not None:
+        payload["source_frame"] = source_frame
+    return capture.record_native_event("loss_mask", "VTGaussianSLAM.get_loss", payload)
+
+
+def _optimizer_parameters(optimizer):
+    parameters = {}
+    for group in optimizer.param_groups:
+        name = group.get("name")
+        values = group.get("params", ())
+        if not isinstance(name, str) or not name or len(values) != 1:
+            raise RuntimeError("VTGaussian-SLAM optimizer groups must contain one named parameter")
+        parameters[name] = values[0]
+    if not parameters:
+        raise RuntimeError("VTGaussian-SLAM optimizer has no named parameters")
+    return parameters
+
+
+def _record_optimizer_step(optimizer, frame, iteration, stage, phase):
+    capture = _capture_session()
+    if capture is not None:
+        capture.record_native_event(
+            "optimizer",
+            "VTGaussianSLAM.rgbd_slam",
+            capture.optimizer_step_payload(
+                _optimizer_parameters(optimizer),
+                optimizer,
+                frame=frame,
+                iteration=iteration,
+                stage=stage,
+                phase=phase,
+            ),
+        )
+
+
+def _record_pose(frame, iteration, rotation, translation, losses, best_loss, extended_tracking,
+                 optimizer_stage="tracking", coverage_stage="tracking_render_pose_coverage", source_frame=None):
+    capture = _capture_session()
+    if capture is None:
+        return None
+    normalized_rotation = F.normalize(rotation)
+    return capture.record_native_event(
+        "pose",
+        "VTGaussianSLAM.rgbd_slam",
+        {
+            "frame": frame,
+            "iteration": iteration,
+            "origin": "native_optimizer",
+            "phase": "candidate_committed",
+            "parameterization": "quaternion_translation_7d",
+            "parameters": {
+                "unnormalized_quaternion": rotation,
+                "translation": translation,
+            },
+            "normalization": {
+                "operation": "torch.nn.functional.normalize",
+                "quaternion": normalized_rotation,
+            },
+            "committed_pose": {
+                "quaternion": normalized_rotation,
+                "translation": translation,
+            },
+            "optimizer_observation": {
+                "source": "VTGaussianSLAM.rgbd_slam",
+                "frame": frame,
+                "iteration": iteration,
+                "stage": optimizer_stage,
+            },
+            "coverage": {
+                    "loss_mask": {
+                        "frame": frame,
+                        "iteration": iteration,
+                        "stage": coverage_stage,
+                        "source_frame": frame if source_frame is None else source_frame,
+                    },
+            },
+            "convergence": {
+                "losses": losses,
+                "best_loss": best_loss,
+                "completed_iterations": iteration + 1,
+                "selection": "minimum_native_tracking_loss",
+                "extended_tracking": extended_tracking,
+            },
+        },
+    )
+
+
+def _capture_append_ids(params, variables, source):
+    capture = variables.get("_native_capture")
+    if capture is None:
+        return
+    stable_ids = variables.get("_native_gaussian_ids")
+    if stable_ids is None:
+        raise RuntimeError("VTGaussian-SLAM added Gaussians without a Section identity table")
+    before_count = len(stable_ids.ids)
+    added_count = int(params["means3D"].shape[0]) - before_count
+    if added_count < 0:
+        raise RuntimeError("VTGaussian-SLAM Section shrank without a stable-ID retirement event")
+    added = stable_ids.append(added_count)
+    variables["_native_stable_gaussian_ids"] = stable_ids.ids
+    capture.record_native_event(
+        "structure",
+        source,
+        {
+            "operation": "add_new_gaussians_base_frame",
+            "before_count": before_count,
+            "after_count": int(params["means3D"].shape[0]),
+            "added_stable_ids": added,
+        },
+    )
+
+
+def _native_streaming_capture_frame(frame_count):
+    enabled = os.environ.get("THREEDGS_SLAM_NATIVE_STREAMING_QUALITY_CAPTURE")
+    if enabled in (None, "", "0"):
+        return None
+    if enabled != "1":
+        raise RuntimeError("THREEDGS_SLAM_NATIVE_STREAMING_QUALITY_CAPTURE must be exactly '1' when set")
+    raw_frame = os.environ.get("THREEDGS_SLAM_NATIVE_STREAMING_QUALITY_FRAME")
+    if raw_frame is None:
+        raise RuntimeError("THREEDGS_SLAM_NATIVE_STREAMING_QUALITY_FRAME is required for native streaming capture")
+    try:
+        frame = int(raw_frame)
+    except ValueError as error:
+        raise RuntimeError("THREEDGS_SLAM_NATIVE_STREAMING_QUALITY_FRAME must be a non-negative integer") from error
+    if frame <= 0 or frame != frame_count - 1:
+        raise RuntimeError("native streaming capture must target the final dataset frame for full-trajectory ATE")
+    return frame
+
+
+def _native_streaming_contract():
+    try:
+        import simulator
+        from simulator.config import ArchitectureConfig
+    except ModuleNotFoundError as error:
+        raise RuntimeError("native streaming capture requires the repository simulator on PYTHONPATH") from error
+    architecture = ArchitectureConfig.load(
+        os.path.join(os.path.dirname(simulator.__file__), "config", "default_architecture.json")
+    )
+    return {
+        "block_edge_pixels": architecture.block_edge_pixels,
+        "active_block_slots": architecture.architecture["active_block_slots"],
+        "minimum_inflight_blocks": architecture.minimum_inflight_blocks,
+    }
+
+
+def _native_capture_mapping_impact_group(params, variables, frame, iteration):
+    """Save one real Mapping tile's pre-step Gaussian rows for later withdrawal replay."""
+    capture = variables.get("_native_capture")
+    if capture is None:
+        return None
+    stable_ids = tuple(variables.get("_native_stable_gaussian_ids", ()))
+    if len(stable_ids) != int(params["means3D"].shape[0]):
+        raise RuntimeError("VTGaussian-SLAM Mapping impact capture requires aligned Section identities")
+    matching_evidence = [
+        (source_frame, observation)
+        for (observation_frame, observation_iteration, stage, source, source_frame), observation
+        in variables.get("_native_rasterizer_evidence", {}).items()
+        if (
+            observation_frame == frame
+            and observation_iteration == iteration
+            and stage == "mapping_render_rgb"
+            and source == "VTGaussianSLAM.get_loss.rgb"
+        )
+    ]
+    if not matching_evidence:
+        raise RuntimeError("VTGaussian-SLAM Mapping impact capture requires its native RGB tile observation")
+    source_frame, evidence = matching_evidence[-1]
+    payload = evidence["payload"]
+    tile_ranges = payload["tile_ranges"].detach().cpu().tolist()
+    point_list = payload["point_list"].detach().cpu().tolist()
+    selected = next((index for index, (start, end) in enumerate(tile_ranges) if end > start), None)
+    if selected is None:
+        raise RuntimeError("VTGaussian-SLAM Mapping did not produce a non-empty native tile")
+    start, end = tile_ranges[selected]
+    rows = []
+    for row in point_list[start:end]:
+        row = int(row)
+        if row not in rows:
+            rows.append(row)
+    if not rows:
+        raise RuntimeError("VTGaussian-SLAM Mapping tile has no source Gaussian rows")
+    gaussian_fields = ("means3D", "rgb_colors", "unnorm_rotations", "logit_opacities", "log_scales")
+    return {
+        "frame": frame,
+        "iteration": iteration,
+        "source_frame": source_frame,
+        "rasterizer_sequence": evidence["sequence"],
+        "tile_index": selected,
+        "tile_range": (int(start), int(end)),
+        "rows": tuple(rows),
+        "stable_gaussian_ids": tuple(stable_ids[index] for index in rows),
+        "pre_mapping_rows": {field: params[field].detach()[rows].clone() for field in gaussian_fields},
+    }
+
+
+def _native_clone_params(params):
+    result = {}
+    for name, value in params.items():
+        if not isinstance(value, torch.Tensor):
+            result[name] = value
+            continue
+        result[name] = torch.nn.Parameter(value.detach().clone().requires_grad_(value.requires_grad))
+    return result
+
+
+def _native_clone_variables(variables):
+    result = {}
+    for name, value in variables.items():
+        if name.startswith("_native_"):
+            result[name] = value
+        elif isinstance(value, torch.Tensor):
+            result[name] = value.detach().clone()
+        else:
+            result[name] = value
+    return result
+
+
+def _native_mapping_quality(rendered_color, reference_color, lpips_model):
+    rendered = torch.clamp(rendered_color.detach(), min=0.0, max=1.0)
+    reference = torch.clamp(reference_color.detach(), min=0.0, max=1.0)
+    mse = F.mse_loss(rendered, reference)
+    if not bool(torch.isfinite(mse).item()) or float(mse.item()) <= 0.0:
+        raise RuntimeError("VTGaussian-SLAM native quality requires a finite non-zero RGB MSE")
+    with torch.no_grad():
+        return {
+            "psnr": float((-10.0 * torch.log10(mse)).item()),
+            "ssim": float(calc_ssim(rendered, reference).item()),
+            "lpips": float(lpips_model(rendered[None], reference[None]).item()),
+        }
+
+
+def _native_tracking_blocks(fields, loss_weights, contract):
+    edge = contract["block_edge_pixels"]
+    required = contract["minimum_inflight_blocks"]
+    if required > contract["active_block_slots"]:
+        raise RuntimeError("VTGaussian-SLAM frozen streaming candidate exceeds active block slots")
+    rgb = fields["rendered_color"]
+    reference = fields["reference_color"]
+    depth = fields["rendered_depth"]
+    color_mask = fields["color_mask"]
+    depth_mask = fields["depth_mask"]
+    rotation = rgb
+    height, width = depth_mask.shape[-2:]
+    blocks = []
+    total_rotation_gradient = None
+    total_translation_gradient = None
+    for y in range(0, height, edge):
+        for x in range(0, width, edge):
+            block_height = min(edge, height - y)
+            block_width = min(edge, width - x)
+            rows = slice(y, y + block_height)
+            columns = slice(x, x + block_width)
+            valid_pixels = int(depth_mask[..., rows, columns].sum().detach().item())
+            if valid_pixels == 0:
+                continue
+            color_residual = torch.abs(reference[..., rows, columns] - rgb[..., rows, columns])
+            depth_residual = torch.abs(fields["rendered_depth"][..., rows, columns] - fields["reference_depth"][..., rows, columns])
+            block_loss = (
+                loss_weights["im"] * color_residual[color_mask[..., rows, columns]].sum()
+                + loss_weights["depth"] * depth_residual[depth_mask[..., rows, columns]].sum()
+            )
+            rotation_gradient, translation_gradient = torch.autograd.grad(
+                block_loss,
+                (fields["camera_rotation"], fields["camera_translation"]),
+                retain_graph=True,
+                allow_unused=False,
+            )
+            gradient_norm = float(torch.sqrt(
+                rotation_gradient.square().sum() + translation_gradient.square().sum()).detach().item()
+            )
+            observable = bool(
+                torch.isfinite(rotation_gradient).all().item()
+                and torch.isfinite(translation_gradient).all().item()
+                and np.isfinite(gradient_norm)
+                and gradient_norm > 0.0
+            )
+            if not observable:
+                continue
+            if total_rotation_gradient is None:
+                total_rotation_gradient = rotation_gradient.detach().clone()
+                total_translation_gradient = translation_gradient.detach().clone()
+            else:
+                total_rotation_gradient.add_(rotation_gradient.detach())
+                total_translation_gradient.add_(translation_gradient.detach())
+            rgb_evidence = fields["rasterizer_evidence"]["rgb"]
+            rgb_mask_sequence = fields["loss_mask_sequences"]["rgb"]
+            if rgb_evidence is None or not isinstance(rgb_mask_sequence, int):
+                raise RuntimeError("VTGaussian-SLAM native streaming block is missing direct RGB evidence")
+            slot = len(blocks)
+            blocks.append(
+                {
+                    "block_slot": slot,
+                    "coordinates": {"x": x, "y": y, "width": block_width, "height": block_height},
+                    "valid_pixels": valid_pixels,
+                    "gradient_norm": gradient_norm,
+                    "pose_observability_valid": True,
+                    "completion_order": slot,
+                    "rasterizer_sequence": rgb_evidence["sequence"],
+                    "loss_mask_sequence": rgb_mask_sequence,
+                }
+            )
+            if len(blocks) == required:
+                return blocks, total_rotation_gradient, total_translation_gradient
+    raise RuntimeError("VTGaussian-SLAM native Tracking did not produce the frozen minimum observable blocks")
+
+
+def _native_w2c(params, frame):
+    rotation = F.normalize(params["cam_unnorm_rots"][..., frame].detach())
+    translation = params["cam_trans"][..., frame].detach()
+    w2c = torch.eye(4, device=rotation.device, dtype=rotation.dtype)
+    w2c[:3, :3] = build_rotation(rotation)
+    w2c[:3, 3] = translation
+    return w2c
+
+
+def _native_trajectory_ate(params, gt_w2c_all_frames):
+    if len(gt_w2c_all_frames) != params["cam_unnorm_rots"].shape[-1]:
+        raise RuntimeError("VTGaussian-SLAM native ATE requires every configured ground-truth pose")
+    estimated = torch.stack([torch.linalg.inv(_native_w2c(params, frame)) for frame in range(len(gt_w2c_all_frames))])
+    ground_truth = torch.stack([torch.linalg.inv(pose) for pose in gt_w2c_all_frames])
+    if not bool(torch.isfinite(estimated).all().item() and torch.isfinite(ground_truth).all().item()):
+        raise RuntimeError("VTGaussian-SLAM native ATE requires finite complete trajectories")
+    translation_error = torch.linalg.norm(estimated[:, :3, 3] - ground_truth[:, :3, 3], dim=1)
+    return float(torch.sqrt(torch.mean(translation_error.square())).item())
+
+
+def _native_tracking_loss(params, variables, curr_data, config, dataset_name, far_depth_filter_thres,
+                          frame, iteration, stage, return_capture_fields):
+    return get_loss(
+        params,
+        curr_data,
+        variables,
+        frame,
+        config['tracking']['loss_weights'],
+        config['tracking']['use_sil_for_loss'],
+        config['tracking']['sil_thres'],
+        config['tracking']['use_l1'],
+        config['tracking']['ignore_outlier_depth_loss'],
+        tracking=True,
+        dataset_name=dataset_name,
+        tracking_iteration=iteration,
+        far_depth_filter_thres=far_depth_filter_thres,
+        capture_iteration=iteration,
+        capture_frame=frame,
+        capture_stage_override=stage,
+        return_capture_fields=return_capture_fields,
+    )
+
+
+def _native_recompute_tracking(params, variables, curr_data, config, dataset_name, far_depth_filter_thres,
+                               frame, strict_iteration, initial_pose):
+    with torch.no_grad():
+        params['cam_unnorm_rots'][..., frame].copy_(initial_pose['rotation'])
+        params['cam_trans'][..., frame].copy_(initial_pose['translation'])
+    optimizer = initialize_optimizer(params, config['tracking']['lrs'], tracking=True)
+    best_loss = float('inf')
+    last_losses = None
+    for iteration in range(strict_iteration + 1):
+        loss, variables, losses = _native_tracking_loss(
+            params, variables, curr_data, config, dataset_name, far_depth_filter_thres,
+            frame, iteration, 'streaming_final_recompute_render', False,
+        )
+        loss.backward()
+        _record_optimizer_step(optimizer, frame, iteration, 'streaming_final', 'before_step')
+        optimizer.step()
+        _record_optimizer_step(optimizer, frame, iteration, 'streaming_final', 'after_step')
+        optimizer.zero_grad(set_to_none=True)
+        best_loss = min(best_loss, float(loss.detach().item()))
+        last_losses = losses
+    if last_losses is None or not np.isfinite(best_loss):
+        raise RuntimeError('VTGaussian-SLAM native final recomputation did not complete')
+    pose_sequence = _record_pose(
+        frame,
+        strict_iteration,
+        params['cam_unnorm_rots'][..., frame].detach(),
+        params['cam_trans'][..., frame].detach(),
+        last_losses,
+        best_loss,
+        False,
+        optimizer_stage='streaming_final',
+        coverage_stage='streaming_final_recompute_render_pose_coverage',
+        source_frame=frame,
+    )
+    if pose_sequence is None:
+        raise RuntimeError('VTGaussian-SLAM native final recomputation did not emit a pose observation')
+    return {
+        'params': params,
+        'variables': variables,
+        'pose_sequence': pose_sequence,
+        'best_loss': best_loss,
+    }
+
+
+def _capture_native_streaming_evidence(params, variables, curr_data, config, dataset_name,
+                                       far_depth_filter_thres, frame, gt_w2c_all_frames,
+                                       strict_pose, initial_pose, impact_group):
+    """Measure the frozen streaming contract against VTGaussian-SLAM's final native Section."""
+    capture = variables.get('_native_capture')
+    if capture is None:
+        raise RuntimeError('native streaming capture requires THREEDGS_SLAM_NATIVE_CAPTURE=1')
+    if strict_pose is None or impact_group is None:
+        raise RuntimeError('native streaming capture requires native strict-pose and Mapping-tile observations')
+    contract = _native_streaming_contract()
+    strict_iteration = strict_pose['iteration']
+    global _native_lpips_model
+    if _native_lpips_model is None:
+        _native_lpips_model = LearnedPerceptualImagePatchSimilarity(net_type='alex', normalize=True).cuda().eval()
+
+    _, variables, _, strict_fields = _native_tracking_loss(
+        params, variables, curr_data, config, dataset_name, far_depth_filter_thres,
+        frame, strict_iteration, 'strict_quality_render', True,
+    )
+    strict_quality = _native_mapping_quality(
+        strict_fields['rendered_color'], strict_fields['reference_color'], _native_lpips_model
+    )
+
+    candidate_params = _native_clone_params(params)
+    candidate_variables = _native_clone_variables(variables)
+    _, candidate_variables, _, candidate_fields = _native_tracking_loss(
+        candidate_params, candidate_variables, curr_data, config, dataset_name, far_depth_filter_thres,
+        frame, strict_iteration, 'streaming_candidate_render', True,
+    )
+    blocks, rotation_gradient, translation_gradient = _native_tracking_blocks(
+        candidate_fields, config['tracking']['loss_weights'], contract
+    )
+    candidate_params['cam_unnorm_rots'].grad = rotation_gradient
+    candidate_params['cam_trans'].grad = translation_gradient
+    candidate_optimizer = initialize_optimizer(candidate_params, config['tracking']['lrs'], tracking=True)
+    _record_optimizer_step(candidate_optimizer, frame, strict_iteration, 'streaming_candidate', 'before_step')
+    candidate_optimizer.step()
+    _record_optimizer_step(candidate_optimizer, frame, strict_iteration, 'streaming_candidate', 'after_step')
+    candidate_optimizer.zero_grad(set_to_none=True)
+    candidate_rotation = candidate_params['cam_unnorm_rots'][..., frame].detach().clone()
+    candidate_translation = candidate_params['cam_trans'][..., frame].detach().clone()
+    if not bool(torch.isfinite(candidate_rotation).all().item() and torch.isfinite(candidate_translation).all().item()):
+        raise RuntimeError('VTGaussian-SLAM native streaming candidate failed its finite pose validity check')
+    schedule_sequence = capture.record_native_event(
+        'streaming_schedule',
+        'VTGaussianSLAM.native_streaming_candidate',
+        {
+            'frame': frame,
+            'iteration': strict_iteration,
+            'candidate_round': 0,
+            'candidate_pose': {
+                'parameterization': 'quaternion_translation_7d',
+                'parameters': {
+                    'unnormalized_quaternion': candidate_rotation,
+                    'translation': candidate_translation,
+                },
+                'normalization': {
+                    'operation': 'torch.nn.functional.normalize',
+                    'quaternion': F.normalize(candidate_rotation),
+                },
+                'accepted': True,
+            },
+            'blocks': blocks,
+        },
+    )
+    _native_tracking_loss(
+        candidate_params, candidate_variables, curr_data, config, dataset_name, far_depth_filter_thres,
+        frame, strict_iteration, 'streaming_candidate_successor_render', False,
+    )
+
+    final = _native_recompute_tracking(
+        _native_clone_params(params), _native_clone_variables(variables), curr_data, config, dataset_name,
+        far_depth_filter_thres, frame, strict_iteration, initial_pose,
+    )
+    _, final_variables, _, final_quality_fields = _native_tracking_loss(
+        final['params'], final['variables'], curr_data, config, dataset_name, far_depth_filter_thres,
+        frame, strict_iteration, 'streaming_final_quality_render', True,
+    )
+    final['variables'] = final_variables
+    final_quality = _native_mapping_quality(
+        final_quality_fields['rendered_color'], final_quality_fields['reference_color'], _native_lpips_model
+    )
+    _, final_variables, _, replay_fields = _native_tracking_loss(
+        final['params'], final['variables'], curr_data, config, dataset_name, far_depth_filter_thres,
+        frame, strict_iteration, 'streaming_final_replay_render', True,
+    )
+    final['variables'] = final_variables
+    replayed_blocks = sum(
+        int(final_quality_fields['depth_mask'][..., block['coordinates']['y']:block['coordinates']['y'] + block['coordinates']['height'],
+            block['coordinates']['x']:block['coordinates']['x'] + block['coordinates']['width']].any().item())
+        for block in blocks
+    )
+    if replay_fields['rasterizer_evidence']['rgb'] is None:
+        raise RuntimeError('VTGaussian-SLAM native final replay is missing its RGB rasterizer observation')
+
+    withdrawn_params = _native_clone_params(final['params'])
+    withdrawn_variables = _native_clone_variables(final['variables'])
+    with torch.no_grad():
+        for field, before_values in impact_group['pre_mapping_rows'].items():
+            withdrawn_params[field][list(impact_group['rows'])].copy_(before_values)
+    withdrawn_loss, _, withdrawn_losses = _native_tracking_loss(
+        withdrawn_params, withdrawn_variables, curr_data, config, dataset_name, far_depth_filter_thres,
+        frame, strict_iteration, 'impact_withdrawal_replay_render', False,
+    )
+    verification_outcome = bool(torch.isfinite(withdrawn_loss).item())
+    capture.record_native_event(
+        'impact',
+        'VTGaussianSLAM.native_withdrawal_replay',
+        {
+            'frame': frame,
+            'iteration': impact_group['iteration'],
+            'stage': 'tracking_withdrawal_replay',
+            'stable_gaussian_ids': impact_group['stable_gaussian_ids'],
+            'consumer_group': 0,
+            'consumer_group_generation': 0,
+            'offline_label': 'conservative',
+            'label_source': 'native VT Section Mapping tile pre-optimizer state withdrawal replay; no low-impact acceptance rule',
+            'withdrawal_replay_id': (
+                f"vtgaussian-slam-frame-{frame}-map-{impact_group['frame']}-iter-{impact_group['iteration']}-tile-{impact_group['tile_index']}"
+            ),
+            'false_positive': False,
+            'false_negative': False,
+            'local_verification': {
+                'outcome': verification_outcome,
+                'method': 'native_tracking_loss_finite_result',
+            },
+            'consumer_group_binding': {
+                'native_rasterizer_sequence': impact_group['rasterizer_sequence'],
+                'native_tile_index': impact_group['tile_index'],
+                'native_tile_range': impact_group['tile_range'],
+                'fresh_replay_group': True,
+            },
+            'withdrawal': {
+                'source_frame': impact_group['frame'],
+                'source_iteration': impact_group['iteration'],
+                'operation': 'restore_pre_mapping_values_for_native_section_tile_group',
+            },
+            'baseline_tracking': {'best_loss': strict_pose['best_loss']},
+            'withdrawn_tracking': {
+                'best_loss': float(withdrawn_loss.detach().item()),
+                'loss_fields': withdrawn_losses,
+            },
+        },
+    )
+    strict_ate = _native_trajectory_ate(params, gt_w2c_all_frames)
+    streaming_ate = _native_trajectory_ate(final['params'], gt_w2c_all_frames)
+    capture.record_native_event(
+        'accuracy',
+        'VTGaussianSLAM.native_streaming_accuracy',
+        {
+            'strict_commit': {
+                'ate': strict_ate,
+                'mapping_quality': strict_quality,
+                'tracking_convergence': {
+                    'completed_iterations': strict_iteration + 1,
+                    'best_loss': strict_pose['best_loss'],
+                },
+                'native_pose_sequence': strict_pose['sequence'],
+            },
+            'streaming_commit': {
+                'ate': streaming_ate,
+                'mapping_quality': final_quality,
+                'tracking_convergence': {
+                    'completed_iterations': strict_iteration + 1,
+                    'best_loss': final['best_loss'],
+                    'candidate_successor_blocks': len(blocks),
+                    'replayed_successor_blocks': replayed_blocks,
+                },
+                'replay_ratio': replayed_blocks / len(blocks),
+                'convergence_rounds': 1,
+                'schedule_sequence': schedule_sequence,
+                'final_native_pose_sequence': final['pose_sequence'],
+            },
+        },
+    )
 
 
 device = torch.device('cuda:0')
@@ -173,6 +846,8 @@ def initialize_params(init_pt_cld, num_frames, mean3_sq_dist, gaussian_distribut
                  'means2D_gradient_accum': torch.zeros(params['means3D'].shape[0]).cuda().float(),
                  'denom': torch.zeros(params['means3D'].shape[0]).cuda().float(),
                  'timestep': torch.zeros(params['means3D'].shape[0]).cuda().float()}
+
+    _capture_section_initialization(params, variables, "VTGaussianSLAM.initialize_params")
 
     return params, variables
 
@@ -409,7 +1084,9 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
              mapping=False, do_ba=False, plot_dir=None, visualize_tracking_loss=False, 
              tracking_iteration=None, additional_mask=None, dataset_name=None, 
              presence_sil_mask_mse_ls=None, sil_thres_ls=None, far_depth_filter_thres=None, vis_mask_thres=0.05,
-             curr_w2c=None, overlap_w2c=None, overlap_gtdepth=None, overlap_last_w2c=None, overlap_last_gtdepth=None, overlap_mid_w2c=None, overlap_mid_gtdepth=None):
+             curr_w2c=None, overlap_w2c=None, overlap_gtdepth=None, overlap_last_w2c=None, overlap_last_gtdepth=None,
+             overlap_mid_w2c=None, overlap_mid_gtdepth=None, capture_iteration=0, capture_frame=None,
+             capture_stage_override=None, return_capture_fields=False):
     """
     Compute loss for mapping and tracking
     """
@@ -423,6 +1100,8 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
             params[k] = v.cuda().float().contiguous()
     
     for k, v in variables.items():
+        if k.startswith("_native_"):
+            continue
         if not isinstance(v, torch.Tensor):
             variables[k] = torch.tensor(v).cuda().float().contiguous()
         else:
@@ -458,12 +1137,38 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
     
     # RGB Rendering
     rendervar['means2D'].retain_grad()
-    im, radius, _, = Renderer(raster_settings=curr_data['cam'])(**rendervar)
+    capture_stage = capture_stage_override or (
+        "tracking_render" if tracking else "mapping_render" if mapping else "initialization_render"
+    )
+    if tracking and tracking_iteration is not None and tracking_iteration >= 0:
+        capture_iteration = tracking_iteration
+    capture_frame = iter_time_idx if capture_frame is None else capture_frame
+    im, radius, _, = _rasterize_with_capture(
+        Renderer(raster_settings=curr_data['cam']),
+        rendervar,
+        params,
+        variables,
+        capture_frame,
+        capture_iteration,
+        f"{capture_stage}_rgb",
+        "VTGaussianSLAM.get_loss.rgb",
+        source_frame=iter_time_idx,
+    )
     variables['means2D'] = rendervar['means2D']  # Gradient only accum from colour render for densification
 
 
     # Depth & Silhouette Rendering
-    depth_sil, _, _, = Renderer(raster_settings=curr_data['cam'])(**depth_sil_rendervar)
+    depth_sil, _, _, = _rasterize_with_capture(
+        Renderer(raster_settings=curr_data['cam']),
+        depth_sil_rendervar,
+        params,
+        variables,
+        capture_frame,
+        capture_iteration,
+        f"{capture_stage}_depth_silhouette",
+        "VTGaussianSLAM.get_loss.depth_silhouette",
+        source_frame=iter_time_idx,
+    )
     depth = depth_sil[0, :, :].unsqueeze(0)
     silhouette = depth_sil[1, :, :]
 
@@ -586,6 +1291,40 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
     if tracking and far_depth_filter_thres is not None and dataset_name != 'replica' and dataset_name != 'scannetpp':
         far_depth_filter_mask = curr_data['depth'] < far_depth_filter_thres
         mask = mask & far_depth_filter_mask
+
+    if tracking and (use_sil_for_loss or ignore_outlier_depth_loss):
+        color_mask = torch.tile(mask, (3, 1, 1))
+    else:
+        color_mask = torch.ones_like(curr_data['im'], dtype=torch.bool)
+    rgb_loss_mask_sequence = _record_loss_mask(
+        variables,
+        capture_frame,
+        capture_iteration,
+        f"{capture_stage}_rgb",
+        {"color": color_mask},
+        source_frame=iter_time_idx,
+    )
+    depth_loss_mask_sequence = _record_loss_mask(
+        variables,
+        capture_frame,
+        capture_iteration,
+        f"{capture_stage}_depth_silhouette",
+        {"depth": mask},
+        source_frame=iter_time_idx,
+    )
+    if tracking:
+        pose_coverage_stage = f"{capture_stage}_pose_coverage"
+        pose_coverage_sequence = _record_loss_mask(
+            variables,
+            capture_frame,
+            capture_iteration,
+            pose_coverage_stage,
+            {"coverage": mask},
+            source_frame=iter_time_idx,
+        )
+    else:
+        pose_coverage_stage = None
+        pose_coverage_sequence = None
         
 
     # Depth loss
@@ -598,7 +1337,6 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
     
     # RGB Loss
     if tracking and (use_sil_for_loss or ignore_outlier_depth_loss):
-        color_mask = torch.tile(mask, (3, 1, 1))
         color_mask = color_mask.detach()
         losses['im'] = torch.abs(curr_data['im'] - im)[color_mask].sum()
     elif tracking:
@@ -683,6 +1421,42 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
     variables['seen'] = seen
     weighted_losses['loss'] = loss
 
+    if return_capture_fields:
+        evidence = variables.get("_native_rasterizer_evidence", {})
+        rgb_key = (capture_frame, capture_iteration, f"{capture_stage}_rgb", "VTGaussianSLAM.get_loss.rgb", iter_time_idx)
+        depth_key = (
+            capture_frame,
+            capture_iteration,
+            f"{capture_stage}_depth_silhouette",
+            "VTGaussianSLAM.get_loss.depth_silhouette",
+            iter_time_idx,
+        )
+        if variables.get("_native_capture") is not None and (rgb_key not in evidence or depth_key not in evidence):
+            raise RuntimeError("VTGaussian-SLAM native loss capture is missing a rasterizer observation")
+        return loss, variables, weighted_losses, {
+            "rendered_color": im,
+            "reference_color": curr_data['im'],
+            "rendered_depth": depth,
+            "reference_depth": curr_data['depth'],
+            "color_mask": color_mask,
+            "depth_mask": mask,
+            "camera_rotation": params['cam_unnorm_rots'],
+            "camera_translation": params['cam_trans'],
+            "capture_frame": capture_frame,
+            "capture_iteration": capture_iteration,
+            "capture_stage": capture_stage,
+            "rasterizer_evidence": {
+                "rgb": evidence.get(rgb_key),
+                "depth_silhouette": evidence.get(depth_key),
+            },
+            "loss_mask_sequences": {
+                "rgb": rgb_loss_mask_sequence,
+                "depth_silhouette": depth_loss_mask_sequence,
+                "pose_coverage": pose_coverage_sequence,
+            },
+            "pose_coverage_stage": pose_coverage_stage,
+        }
+
     if presence_sil_mask_mse_ls is not None:
         return loss, variables, weighted_losses, presence_sil_mask_mse_ls, sil_thres_ls
     
@@ -743,8 +1517,17 @@ def add_new_gaussians_base_frame(params, variables, ori_curr_data, densify_curr_
      # Silhouette Rendering
     transformed_gaussians = transform_to_frame(params, time_idx, gaussians_grad=False, camera_grad=False)
     depth_sil_rendervar = transformed_params2depthplussilhouette(params, ori_curr_data['w2c'],
-                                                                 transformed_gaussians)
-    depth_sil, _, _, = Renderer(raster_settings=ori_curr_data['cam'])(**depth_sil_rendervar)
+                                                                    transformed_gaussians)
+    depth_sil, _, _, = _rasterize_with_capture(
+        Renderer(raster_settings=ori_curr_data['cam']),
+        depth_sil_rendervar,
+        params,
+        variables,
+        time_idx,
+        0,
+        "section_growth_silhouette",
+        "VTGaussianSLAM.add_new_gaussians_base_frame",
+    )
     silhouette = depth_sil[1, :, :]
     non_presence_sil_mask = (silhouette < sil_thres)
     # Check for new foreground objects by using GT depth
@@ -806,6 +1589,7 @@ def add_new_gaussians_base_frame(params, variables, ori_curr_data, densify_curr_
         variables['max_2D_radius'] = torch.zeros(num_pts, device="cuda").float()
         new_timestep = time_idx*torch.ones(new_pt_cld.shape[0],device="cuda").float()
         variables['timestep'] = torch.cat((variables['timestep'],new_timestep),dim=0)
+        _capture_append_ids(params, variables, "VTGaussianSLAM.add_new_gaussians_base_frame")
 
     else:
         add_number = 0
@@ -930,6 +1714,8 @@ def concat_keyframes_params_base_frame(params_ls, variables_ls, selected_time_id
     variables = {}
     for idx in quantized_selected_time_idx:
         for k, v in variables_ls[idx].items():
+            if k.startswith("_native_"):
+                continue
             v = v.cuda().float().contiguous()
             if (k not in variables) and (k in ['max_2D_radius', 'means2D_gradient_accum', 'denom', 'timestep']):
                 variables[k] = v
@@ -937,6 +1723,7 @@ def concat_keyframes_params_base_frame(params_ls, variables_ls, selected_time_id
                 variables[k] = torch.cat((variables[k], v), dim=0)
             
     variables['scene_radius'] = variables_ls[quantized_selected_time_idx[-1]]['scene_radius']
+    _compose_capture_metadata(variables, [variables_ls[idx] for idx in quantized_selected_time_idx])
 
     return params, variables, num_gs_per_base_frame
 
@@ -965,11 +1752,14 @@ def concat_global(cat_params, cat_variables, cat_num_gs_per_frame=None, global_p
 
     variables = {}
     for k, v in cat_variables.items():
+        if k.startswith("_native_"):
+            continue
         v = v.cuda().float().contiguous()
         if k in global_variables and k in ['max_2D_radius', 'means2D_gradient_accum', 'denom', 'timestep']:
             variables[k] = torch.cat((global_variables[k], v), dim=0)
             
     variables['scene_radius'] = cat_variables['scene_radius']
+    _compose_capture_metadata(variables, [global_variables, cat_variables])
 
     if cat_num_gs_per_frame is not None:
         return params, variables, num_gs_per_frame
@@ -1359,6 +2149,11 @@ def rgbd_slam(config: dict):
     # numofgs
     num_gs_per_frame_ls = [params['means3D'].shape[0]]
 
+    native_streaming_frame = _native_streaming_capture_frame(num_frames)
+    native_strict_pose = None
+    native_tracking_initial_pose = None
+    native_mapping_impact_group = None
+
     depth_mean_ls = []
 
     if dataset_name == 'scannetpp':
@@ -1402,6 +2197,7 @@ def rgbd_slam(config: dict):
     else:    
         # Iterate over Scan
         for time_idx in tqdm(range(checkpoint_time_idx, num_frames)):
+            native_streaming_target = native_streaming_frame == time_idx
             
             # Load RGBD frames incrementally instead of all frames
             color, depth, _, gt_pose = dataset[time_idx]
@@ -1668,6 +2464,16 @@ def rgbd_slam(config: dict):
             ################################################################################
             tracking_start_time = time.time()
             if time_idx > 0 and not config['tracking']['use_gt_poses']:
+                if native_streaming_target:
+                    if base_frame_idx != 0:
+                        raise RuntimeError(
+                            'VTGaussian-SLAM native streaming capture is bounded to one Section; '
+                            'configure num_frames no larger than baseframe_every'
+                        )
+                    native_tracking_initial_pose = {
+                        'rotation': params_ls[base_frame_idx]['cam_unnorm_rots'][..., time_idx].detach().clone(),
+                        'translation': params_ls[base_frame_idx]['cam_trans'][..., time_idx].detach().clone(),
+                    }
                 # Reset Optimizer & Learning Rates for tracking
                 if base_frame_idx == 0:
                     for k, v in params_ls[base_frame_idx].items():
@@ -1761,6 +2567,7 @@ def rgbd_slam(config: dict):
                             candidate_cam_tran = tracking_cat_params['cam_trans'][..., time_idx].detach().clone()
         
                 current_min_loss = float(1e20)
+                candidate_optimizer_iteration = None
                 # Tracking Optimization
                 iter = 0
                 do_continue_slam = False
@@ -1887,7 +2694,9 @@ def rgbd_slam(config: dict):
 
                     if dataset_name == 'replica':
                         loss.backward()
+                        _record_optimizer_step(optimizer, time_idx, iter, "tracking", "before_step")
                         optimizer.step()
+                        _record_optimizer_step(optimizer, time_idx, iter, "tracking", "after_step")
                         optimizer.zero_grad(set_to_none=True)
 
                         if config['tracking']['onlybase_overlap']:
@@ -1968,6 +2777,7 @@ def rgbd_slam(config: dict):
                                 elif base_frame_idx >= 1:
                                     candidate_cam_unnorm_rot = tracking_cat_params['cam_unnorm_rots'][..., time_idx].detach().clone()
                                     candidate_cam_tran = tracking_cat_params['cam_trans'][..., time_idx].detach().clone()
+                                candidate_optimizer_iteration = iter
                                 
                             # Report Progress
                             if config['report_iter_progress']:
@@ -1982,33 +2792,49 @@ def rgbd_slam(config: dict):
                             if idx_in_base_frame_set == 0 and iter <= 30:
                                 if len(earliest_tracking_selected_baseframes) == 2:
                                     loss.backward()
+                                    _record_optimizer_step(optimizer, time_idx, iter, "tracking", "before_step")
                                     optimizer.step()
+                                    _record_optimizer_step(optimizer, time_idx, iter, "tracking", "after_step")
                                     optimizer.zero_grad(set_to_none=True)
                                     loss1.backward()
+                                    _record_optimizer_step(optimizer1, time_idx, iter, "tracking_alternative_1", "before_step")
                                     optimizer1.step()
+                                    _record_optimizer_step(optimizer1, time_idx, iter, "tracking_alternative_1", "after_step")
                                     optimizer1.zero_grad(set_to_none=True)
                                 elif len(earliest_tracking_selected_baseframes) == 3:
                                     loss.backward()
+                                    _record_optimizer_step(optimizer, time_idx, iter, "tracking", "before_step")
                                     optimizer.step()
+                                    _record_optimizer_step(optimizer, time_idx, iter, "tracking", "after_step")
                                     optimizer.zero_grad(set_to_none=True)
                                     loss1.backward()
+                                    _record_optimizer_step(optimizer1, time_idx, iter, "tracking_alternative_1", "before_step")
                                     optimizer1.step()
+                                    _record_optimizer_step(optimizer1, time_idx, iter, "tracking_alternative_1", "after_step")
                                     optimizer1.zero_grad(set_to_none=True)
                                     loss2.backward()
+                                    _record_optimizer_step(optimizer2, time_idx, iter, "tracking_alternative_2", "before_step")
                                     optimizer2.step()
+                                    _record_optimizer_step(optimizer2, time_idx, iter, "tracking_alternative_2", "after_step")
                                     optimizer2.zero_grad(set_to_none=True)
                                 elif len(earliest_tracking_selected_baseframes) == 1:
                                     loss.backward()
+                                    _record_optimizer_step(optimizer, time_idx, iter, "tracking", "before_step")
                                     optimizer.step()
+                                    _record_optimizer_step(optimizer, time_idx, iter, "tracking", "after_step")
                                     optimizer.zero_grad(set_to_none=True)
                             else:
                                 loss.backward()
+                                _record_optimizer_step(optimizer, time_idx, iter, "tracking", "before_step")
                                 optimizer.step()
+                                _record_optimizer_step(optimizer, time_idx, iter, "tracking", "after_step")
                                 optimizer.zero_grad(set_to_none=True)
                             
                         else:
                             loss.backward()
+                            _record_optimizer_step(optimizer, time_idx, iter, "tracking", "before_step")
                             optimizer.step()
+                            _record_optimizer_step(optimizer, time_idx, iter, "tracking", "after_step")
                             optimizer.zero_grad(set_to_none=True)
 
                         if idx_in_base_frame_set == 0 and iter <= 30 and len(earliest_tracking_selected_baseframes) > 1:
@@ -2197,6 +3023,7 @@ def rgbd_slam(config: dict):
                                 elif base_frame_idx >= 1:
                                     candidate_cam_unnorm_rot = tracking_cat_params['cam_unnorm_rots'][..., time_idx].detach().clone()
                                     candidate_cam_tran = tracking_cat_params['cam_trans'][..., time_idx].detach().clone()
+                                candidate_optimizer_iteration = iter
                                 
                             # Report Progress
                             if config['report_iter_progress']:
@@ -2277,7 +3104,22 @@ def rgbd_slam(config: dict):
                             tracking_cat_params['cam_trans'] = params_ls[base_frame_idx]['cam_trans']
 
 
-                  
+                if candidate_optimizer_iteration is not None:
+                    pose_sequence = _record_pose(
+                        time_idx,
+                        candidate_optimizer_iteration,
+                        candidate_cam_unnorm_rot,
+                        candidate_cam_tran,
+                        losses,
+                        current_min_loss,
+                        do_continue_slam,
+                    )
+                    if native_streaming_target:
+                        native_strict_pose = {
+                            'sequence': pose_sequence,
+                            'iteration': candidate_optimizer_iteration,
+                            'best_loss': float(current_min_loss),
+                        }
 
             elif time_idx > 0 and config['tracking']['use_gt_poses']:
                 with torch.no_grad():
@@ -2545,13 +3387,14 @@ def rgbd_slam(config: dict):
                             loss, cat_variables, losses = get_loss(cat_params, iter_data, cat_variables, iter_time_idx, config['mapping']['loss_weights'],
                                                             config['mapping']['use_sil_for_loss'], config['mapping']['sil_thres'],
                                                             config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name, 
-                                                            do_ba=ba, additional_mask=None)
+                                                            do_ba=ba, additional_mask=None, capture_iteration=iter, capture_frame=time_idx)
                             
          
                             if base_frame_idx != 0:
                                 loss_global, cat_variables_global, losses_global = get_loss(cat_params_global, iter_data, cat_variables_global, iter_time_idx, config['mapping']['loss_weights'],
                                                     config['mapping']['use_sil_for_loss'], config['mapping']['sil_thres'],
-                                                    config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], do_ba=ba, mapping=True, dataset_name=dataset_name)
+                                                    config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], do_ba=ba, mapping=True, dataset_name=dataset_name,
+                                                    capture_iteration=iter, capture_frame=time_idx)
        
                                 loss = loss + loss_global
 
@@ -2594,12 +3437,14 @@ def rgbd_slam(config: dict):
                       
                             loss, cat_variables, losses = get_loss(cat_params, iter_data, cat_variables, iter_time_idx, config['mapping']['loss_weights'],
                                                             config['mapping']['use_sil_for_loss'], config['mapping']['sil_thres'],
-                                                            config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name, additional_mask=None)
+                                                            config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name,
+                                                            additional_mask=None, capture_iteration=iter, capture_frame=time_idx)
                             
                             if base_frame_idx != 0 and (selected_rand_keyframe_idx % config['baseframe_every'] == 0):
                                 loss_global, cat_variables_global, losses_global = get_loss(cat_params_global, iter_data, cat_variables_global, iter_time_idx, config['mapping']['loss_weights'],
                                                     config['mapping']['use_sil_for_loss'], config['mapping']['sil_thres'],
-                                                    config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name)
+                                                    config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name,
+                                                    capture_iteration=iter, capture_frame=time_idx)
                                 loss = loss + loss_global
 
                         
@@ -2629,12 +3474,14 @@ def rgbd_slam(config: dict):
                                 # Loss for current frame
                                 loss_per, cat_variables, losses = get_loss(cat_params, iter_data, cat_variables, iter_time_idx, config['mapping']['loss_weights'],
                                                             config['mapping']['use_sil_for_loss'], config['mapping']['sil_thres'],
-                                                            config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name)
+                                                            config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name,
+                                                            capture_iteration=iter, capture_frame=time_idx)
                                 
                                 if base_frame_idx != 0:
                                     loss_per_global, cat_variables_global, losses_global = get_loss(cat_params_global, iter_data, cat_variables_global, iter_time_idx, config['mapping']['loss_weights'],
                                                         config['mapping']['use_sil_for_loss'], config['mapping']['sil_thres'],
-                                                        config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name)
+                                                        config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name,
+                                                        capture_iteration=iter, capture_frame=time_idx)
       
                                     loss_per = loss_per + loss_per_global   
       
@@ -2661,7 +3508,8 @@ def rgbd_slam(config: dict):
                                 # Loss for current frame
                                 loss_per, cat_variables, losses = get_loss(cat_params, iter_data, cat_variables, iter_time_idx, config['mapping']['loss_weights'],
                                                             config['mapping']['use_sil_for_loss'], config['mapping']['sil_thres'],
-                                                            config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name)
+                                                            config['mapping']['use_l1'], config['mapping']['ignore_outlier_depth_loss'], mapping=True, dataset_name=dataset_name,
+                                                            capture_iteration=iter, capture_frame=time_idx)
 
                                 loss = loss_per + loss
                         
@@ -2683,6 +3531,10 @@ def rgbd_slam(config: dict):
 
 
                     # Backprop
+                    if native_streaming_target:
+                        native_mapping_impact_group = _native_capture_mapping_impact_group(
+                            cat_params, cat_variables, time_idx, iter
+                        )
                     loss.backward()
                    
                     with torch.no_grad():
@@ -2691,10 +3543,14 @@ def rgbd_slam(config: dict):
                             pass
                             # We do not prune gaussians during mapping
                         # Optimizer Update
+                        _record_optimizer_step(optimizer, time_idx, iter, "mapping", "before_step")
                         optimizer.step()
+                        _record_optimizer_step(optimizer, time_idx, iter, "mapping", "after_step")
                         
                         if base_frame_idx != 0:
+                            _record_optimizer_step(optimizer_fixed, time_idx, iter, "mapping_fixed", "before_step")
                             optimizer_fixed.step()
+                            _record_optimizer_step(optimizer_fixed, time_idx, iter, "mapping_fixed", "after_step")
 
 
                         optimizer.zero_grad(set_to_none=True)
@@ -2829,6 +3685,19 @@ def rgbd_slam(config: dict):
                 wandb_time_step += 1
 
 
+            if native_streaming_target:
+                if native_tracking_initial_pose is None:
+                    raise RuntimeError('VTGaussian-SLAM native streaming capture did not observe final Tracking initialization')
+                if native_strict_pose is None or native_strict_pose['sequence'] is None:
+                    raise RuntimeError('VTGaussian-SLAM native streaming capture did not observe final strict Tracking pose')
+                if native_mapping_impact_group is None:
+                    raise RuntimeError('VTGaussian-SLAM native streaming capture did not observe final Mapping tile')
+                _capture_native_streaming_evidence(
+                    params_ls[0], variables_ls[0], curr_data, config, dataset_name, far_depth_filter_thres,
+                    time_idx, gt_w2c_all_frames, native_strict_pose, native_tracking_initial_pose,
+                    native_mapping_impact_group,
+                )
+
             for i in range(len(params_ls)):
                 for k, v in params_ls[i].items():
                     if isinstance(v, torch.Tensor):
@@ -2889,6 +3758,9 @@ def rgbd_slam(config: dict):
         # Close WandB Run
         if config['use_wandb']:
             wandb.finish()
+        capture = _capture_session()
+        if capture is not None:
+            capture.close()
 
 
 
