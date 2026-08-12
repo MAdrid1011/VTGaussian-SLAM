@@ -1,0 +1,4 @@
+[submodule "diff-gaussian-rasterization-w-depth-smallerGSradii.git"]
+	path = diff-gaussian-rasterization-w-depth-smallerGSradii.git
+	url = https://github.com/MAdrid1011/VTGaussian-rasterizer.git
+	branch = capture/vtgaussian-rasterizer-tile-variants
