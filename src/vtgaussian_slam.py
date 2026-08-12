@@ -44,6 +44,7 @@ import copy
 
 
 _native_lpips_model = None
+_NATIVE_QUALITY_PROTOCOL = "full_frame_rgb_v1"
 
 
 def _capture_session():
@@ -380,17 +381,11 @@ def _native_clone_data(data):
 
 
 def _native_mapping_quality(rendered_color, reference_color, lpips_model):
-    rendered = torch.clamp(rendered_color.detach(), min=0.0, max=1.0)
-    reference = torch.clamp(reference_color.detach(), min=0.0, max=1.0)
-    mse = F.mse_loss(rendered, reference)
-    if not bool(torch.isfinite(mse).item()) or float(mse.item()) <= 0.0:
-        raise RuntimeError("VTGaussian-SLAM native quality requires a finite non-zero RGB MSE")
-    with torch.no_grad():
-        return {
-            "psnr": float((-10.0 * torch.log10(mse)).item()),
-            "ssim": float(calc_ssim(rendered, reference).item()),
-            "lpips": float(lpips_model(rendered[None], reference[None]).item()),
-        }
+    try:
+        from simulator.quality import measure_full_frame_rgb_quality
+    except ModuleNotFoundError as error:
+        raise RuntimeError("native quality capture requires the repository simulator on PYTHONPATH") from error
+    return measure_full_frame_rgb_quality(rendered_color, reference_color, lpips_model)
 
 
 def _native_tracking_blocks(fields, loss_weights, contract):
@@ -783,6 +778,7 @@ def _finalize_native_streaming_evidence(pending, strict_params, successor_data, 
             'strict_commit': {
                 'ate': strict_ate,
                 'mapping_quality': pending['strict_quality'],
+                'quality_protocol': _NATIVE_QUALITY_PROTOCOL,
                 'tracking_convergence': {
                     'completed_iterations': strict_iteration + 1,
                     'best_loss': pending['strict_pose']['best_loss'],
@@ -792,6 +788,7 @@ def _finalize_native_streaming_evidence(pending, strict_params, successor_data, 
             'streaming_commit': {
                 'ate': streaming_ate,
                 'mapping_quality': final_quality,
+                'quality_protocol': _NATIVE_QUALITY_PROTOCOL,
                 'tracking_convergence': {
                     'completed_iterations': strict_iteration + 1,
                     'best_loss': final['best_loss'],
