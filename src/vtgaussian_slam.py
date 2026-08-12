@@ -45,7 +45,7 @@ import copy
 
 
 _native_lpips_model = None
-_NATIVE_QUALITY_PROTOCOL = "full_frame_rgb_v1"
+_NATIVE_QUALITY_PROTOCOL = "valid_depth_rgb_v2"
 
 
 @contextmanager
@@ -396,12 +396,12 @@ def _native_clone_data(data):
     return result
 
 
-def _native_mapping_quality(rendered_color, reference_color, lpips_model):
+def _native_mapping_quality(rendered_color, reference_color, reference_depth, lpips_model):
     try:
-        from simulator.quality import measure_full_frame_rgb_quality
+        from simulator.quality import measure_valid_depth_rgb_quality
     except ModuleNotFoundError as error:
         raise RuntimeError("native quality capture requires the repository simulator on PYTHONPATH") from error
-    return measure_full_frame_rgb_quality(rendered_color, reference_color, lpips_model)
+    return measure_valid_depth_rgb_quality(rendered_color, reference_color, reference_depth, lpips_model)
 
 
 def _native_measure_mapping_quality(params, variables, curr_data, config, dataset_name,
@@ -425,7 +425,12 @@ def _native_measure_mapping_quality(params, variables, curr_data, config, datase
     finally:
         if capture is not None:
             variables["_native_capture"] = capture
-    return _native_mapping_quality(fields["rendered_color"], fields["reference_color"], _native_lpips_model)
+    return _native_mapping_quality(
+        fields["rendered_color"],
+        fields["reference_color"],
+        fields["reference_depth"],
+        _native_lpips_model,
+    )
 
 
 def _native_replay_section_mapping(params, variables, dataset, cam, intrinsics, first_frame_w2c,
