@@ -1,0 +1,5 @@
+# Local datasets, Python caches, and manually cloned rasterizer variants.
+__pycache__/
+*.py[cod]
+data/
+diff-gaussian-rasterization-w-depth-smallerGSradii.git/

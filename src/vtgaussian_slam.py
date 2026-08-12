@@ -283,9 +283,10 @@ def _native_streaming_contract():
         from simulator.config import ArchitectureConfig
     except ModuleNotFoundError as error:
         raise RuntimeError("native streaming capture requires the repository simulator on PYTHONPATH") from error
-    architecture = ArchitectureConfig.load(
-        os.path.join(os.path.dirname(simulator.__file__), "config", "default_architecture.json")
-    )
+    architecture_path = os.environ.get("THREEDGS_SLAM_NATIVE_CAPTURE_ARCHITECTURE")
+    if architecture_path is None:
+        architecture_path = os.path.join(os.path.dirname(simulator.__file__), "config", "default_architecture.json")
+    architecture = ArchitectureConfig.load(architecture_path)
     return {
         "block_edge_pixels": architecture.block_edge_pixels,
         "active_block_slots": architecture.architecture["active_block_slots"],
