@@ -1876,9 +1876,8 @@ def update_params_ls(params_ls, selected_time_idx, cat_params, num_gs_per_frame,
         i += 1
 
     for param in params_ls:
-        for k, v in param.items():
-            if k in ['cam_unnorm_rot', 'cam_trans']:
-                param[k] = cat_params[k]
+        param['cam_unnorm_rots'] = cat_params['cam_unnorm_rots']
+        param['cam_trans'] = cat_params['cam_trans']
     return params_ls
 
 
@@ -3307,7 +3306,9 @@ def rgbd_slam(config: dict):
                         base_frame_idx = int(time_idx/config['baseframe_every'])
                         
                         # update the params in the list
-                        params, variables, add_number = add_new_gaussians_base_frame(params, variables, ori_curr_data, densify_curr_data, config['mapping']['sil_thres'],
+                        # Mapping updates live in params_ls.  Growing the stale initial
+                        # params object would discard the previous frame's optimized map.
+                        params, variables, add_number = add_new_gaussians_base_frame(params_ls[base_frame_idx], variables_ls[base_frame_idx], ori_curr_data, densify_curr_data, config['mapping']['sil_thres'],
                                                                         time_idx, config['mean_sq_dist_method'], config['gaussian_distribution'], config, mask_variation=mask_variation)
                         base_frame_idx = int(time_idx/config['baseframe_every'])
                         params_ls[base_frame_idx] = params
