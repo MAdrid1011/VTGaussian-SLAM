@@ -767,7 +767,6 @@ def _prepare_native_streaming_evidence(params, variables, curr_data, config, dat
         'impact_group': impact_group,
         'target_data': _native_clone_data(curr_data),
         'mapping_seed': mapping_seed,
-        'target_mapping_gaussian_count': int(params['means3D'].shape[0]),
         'candidate_params': candidate_params,
         'candidate_variables': candidate_variables,
         'blocks': blocks,
@@ -845,20 +844,25 @@ def _finalize_native_streaming_evidence(pending, strict_params, strict_variables
         config, dataset_name, frame, pending['target_data'], gt_w2c_all_frames,
         mapping_seed['mask_variation'], mapping_seed['mapping_rng_state'],
     )
-    if int(final_params['means3D'].shape[0]) != pending['target_mapping_gaussian_count']:
-        raise RuntimeError('VTGaussian-SLAM final Mapping replay changed the native target Gaussian count')
-    # Mapping-quality replays are capture-silent, but the final successor
-    # replay must use the stable IDs already emitted by the strict target
-    # Mapping lifecycle.  The shared table can contain later strict additions;
-    # truncate it to this reproduced target-map state.
-    native_ids = mapping_seed['variables'].get('_native_gaussian_ids')
-    if native_ids is None:
-        raise RuntimeError('VTGaussian-SLAM final Mapping replay lost its native Gaussian identity table')
-    final_variables['_native_capture'] = capture
-    final_variables['_native_gaussian_ids'] = native_ids
-    final_variables['_native_stable_gaussian_ids'] = tuple(
-        native_ids.ids[:pending['target_mapping_gaussian_count']]
+    # Final Mapping is a separate, native recomputation branch.  Its
+    # pose-dependent densification can legitimately differ from the strict
+    # run, so publish a distinct stable lifecycle before its observed
+    # successor replay instead of borrowing strict-map row identities.
+    replay_ids = capture.gaussian_ids('VTGaussianSLAM.final_mapping_replay')
+    replay_stable_ids = replay_ids.initialize(int(final_params['means3D'].shape[0]))
+    capture.record_native_event(
+        'structure',
+        'VTGaussianSLAM.final_mapping_replay',
+        {
+            'operation': 'quality_replay_initialize',
+            'before_count': 0,
+            'after_count': len(replay_stable_ids),
+            'stable_gaussian_ids': replay_stable_ids,
+        },
     )
+    final_variables['_native_capture'] = capture
+    final_variables['_native_gaussian_ids'] = replay_ids
+    final_variables['_native_stable_gaussian_ids'] = replay_stable_ids
     replay_params = initialize_camera_pose(
         final_params, successor_frame, forward_prop=config['tracking']['forward_prop']
     )
