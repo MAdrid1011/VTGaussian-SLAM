@@ -3,7 +3,7 @@ import os
 import shutil
 import sys
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from importlib.machinery import SourceFileLoader
 
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +46,56 @@ import copy
 
 _native_lpips_model = None
 _NATIVE_QUALITY_PROTOCOL = "valid_depth_rgb_v2"
+_native_capture_gate_enabled = True
+_native_pending_structure_events = []
+
+
+def _native_capture_is_active():
+    return (
+        _native_capture_gate_enabled
+        and os.environ.get("THREEDGS_SLAM_NATIVE_CAPTURE") not in (None, "", "0")
+    )
+
+
+def _flush_native_structure_events():
+    capture = _capture_session()
+    if capture is None or not _native_capture_is_active():
+        return
+    pending = list(_native_pending_structure_events)
+    _native_pending_structure_events.clear()
+    for source, payload in pending:
+        capture.record_native_event("structure", source, payload)
+
+
+def _record_or_defer_native_structure(capture, source, payload):
+    if _native_capture_is_active():
+        _flush_native_structure_events()
+        capture.record_native_event("structure", source, payload)
+    else:
+        _native_pending_structure_events.append((source, payload))
+
+
+def _native_set_capture_gate(enabled):
+    global _native_capture_gate_enabled
+    _native_capture_gate_enabled = bool(enabled)
+    if _native_capture_gate_enabled:
+        _flush_native_structure_events()
+
+
+@contextmanager
+def _native_capture_scope(enabled):
+    previous = _native_capture_gate_enabled
+    _native_set_capture_gate(enabled)
+    try:
+        yield
+    finally:
+        _native_set_capture_gate(previous)
+
+
+def _native_reset_capture_state():
+    global _native_capture_gate_enabled
+    _native_capture_gate_enabled = True
+    _native_pending_structure_events.clear()
 
 
 @contextmanager
@@ -84,8 +134,8 @@ def _capture_section_initialization(params, variables, source):
     variables["_native_capture"] = capture
     variables["_native_gaussian_ids"] = stable_ids
     variables["_native_stable_gaussian_ids"] = active
-    capture.record_native_event(
-        "structure",
+    _record_or_defer_native_structure(
+        capture,
         source,
         {
             "operation": "section_initialize",
@@ -115,8 +165,9 @@ def _compose_capture_metadata(target, sources):
 
 def _capture_context(params, variables, frame, iteration, stage, source, source_frame=None):
     capture = variables.get("_native_capture")
-    if capture is None:
+    if capture is None or not _native_capture_is_active():
         return None
+    _flush_native_structure_events()
     stable_ids = tuple(variables.get("_native_stable_gaussian_ids", ()))
     if len(stable_ids) != int(params["means3D"].shape[0]):
         raise RuntimeError("VTGaussian-SLAM stable Gaussian IDs do not match renderer rows")
@@ -132,7 +183,7 @@ def _capture_context(params, variables, frame, iteration, stage, source, source_
 
 def _rasterize_with_capture(rasterizer, render_args, params, variables, frame, iteration, stage, source, source_frame=None):
     capture = variables.get("_native_capture")
-    if capture is None:
+    if capture is None or not _native_capture_is_active():
         return rasterizer(**render_args)
     try:
         from diff_gaussian_rasterization import set_binning_capture_callback
@@ -153,7 +204,7 @@ def _rasterize_with_capture(rasterizer, render_args, params, variables, frame, i
 
 def _record_loss_mask(variables, frame, iteration, stage, valid_pixel_mask, source_frame=None):
     capture = variables.get("_native_capture")
-    if capture is None:
+    if capture is None or not _native_capture_is_active():
         return
     payload = {
         "frame": frame,
@@ -181,7 +232,8 @@ def _optimizer_parameters(optimizer):
 
 def _record_optimizer_step(optimizer, frame, iteration, stage, phase):
     capture = _capture_session()
-    if capture is not None:
+    if capture is not None and _native_capture_is_active():
+        _flush_native_structure_events()
         capture.record_native_event(
             "optimizer",
             "VTGaussianSLAM.rgbd_slam",
@@ -199,8 +251,9 @@ def _record_optimizer_step(optimizer, frame, iteration, stage, phase):
 def _record_pose(frame, iteration, rotation, translation, losses, best_loss, extended_tracking,
                  optimizer_stage="tracking", coverage_stage="tracking_render_pose_coverage", source_frame=None):
     capture = _capture_session()
-    if capture is None:
+    if capture is None or not _native_capture_is_active():
         return None
+    _flush_native_structure_events()
     normalized_rotation = F.normalize(rotation)
     return capture.record_native_event(
         "pose",
@@ -261,8 +314,8 @@ def _capture_append_ids(params, variables, source):
         raise RuntimeError("VTGaussian-SLAM Section shrank without a stable-ID retirement event")
     added = stable_ids.append(added_count)
     variables["_native_stable_gaussian_ids"] = stable_ids.ids
-    capture.record_native_event(
-        "structure",
+    _record_or_defer_native_structure(
+        capture,
         source,
         {
             "operation": "add_new_gaussians_base_frame",
@@ -314,7 +367,7 @@ def _native_streaming_contract():
 def _native_capture_mapping_impact_group(params, variables, frame, iteration):
     """Save one real Mapping tile's pre-step Gaussian rows for later withdrawal replay."""
     capture = variables.get("_native_capture")
-    if capture is None:
+    if capture is None or not _native_capture_is_active():
         return None
     stable_ids = tuple(variables.get("_native_stable_gaussian_ids", ()))
     if len(stable_ids) != int(params["means3D"].shape[0]):
@@ -639,9 +692,9 @@ def _native_recompute_tracking(params, variables, curr_data, config, dataset_nam
     best_losses = None
     last_losses = None
     final_fields = None
-    capture_context = nullcontext() if capture_evidence else _native_capture_disabled()
-    with capture_context:
-        for iteration in range(strict_iteration + 1):
+    for iteration in range(strict_iteration + 1):
+        capture_iteration = capture_evidence and iteration == strict_iteration
+        with _native_capture_scope(capture_iteration):
             if return_final_fields and iteration == strict_iteration:
                 loss, variables, losses, final_fields = _native_tracking_loss(
                     params, variables, curr_data, config, dataset_name, far_depth_filter_thres,
@@ -677,18 +730,19 @@ def _native_recompute_tracking(params, variables, curr_data, config, dataset_nam
         params['cam_trans'][..., frame].copy_(best_translation)
     pose_sequence = None
     if capture_evidence:
-        pose_sequence = _record_pose(
-            frame,
-            strict_iteration,
-            params['cam_unnorm_rots'][..., frame].detach(),
-            params['cam_trans'][..., frame].detach(),
-            best_losses,
-            best_loss,
-            False,
-            optimizer_stage=optimizer_stage,
-            coverage_stage=coverage_stage,
-            source_frame=frame,
-        )
+        with _native_capture_scope(True):
+            pose_sequence = _record_pose(
+                frame,
+                strict_iteration,
+                params['cam_unnorm_rots'][..., frame].detach(),
+                params['cam_trans'][..., frame].detach(),
+                best_losses,
+                best_loss,
+                False,
+                optimizer_stage=optimizer_stage,
+                coverage_stage=coverage_stage,
+                source_frame=frame,
+            )
         if pose_sequence is None:
             raise RuntimeError('VTGaussian-SLAM native final recomputation did not emit a pose observation')
     return {
@@ -718,20 +772,21 @@ def _prepare_native_streaming_evidence(params, variables, curr_data, config, dat
     # begin at the target's native pre-Mapping state.
     candidate_params = _native_clone_params(mapping_seed['params'])
     candidate_variables = _native_clone_variables(mapping_seed['variables'])
-    _, candidate_variables, _, candidate_fields = _native_tracking_loss(
-        candidate_params, candidate_variables, curr_data, config, dataset_name, far_depth_filter_thres,
-        frame, strict_iteration, 'streaming_candidate_render', True,
-    )
-    blocks, rotation_gradient, translation_gradient = _native_tracking_blocks(
-        candidate_fields, config['tracking']['loss_weights'], contract
-    )
-    candidate_params['cam_unnorm_rots'].grad = rotation_gradient
-    candidate_params['cam_trans'].grad = translation_gradient
-    candidate_optimizer = initialize_optimizer(candidate_params, config['tracking']['lrs'], tracking=True)
-    _record_optimizer_step(candidate_optimizer, frame, strict_iteration, 'streaming_candidate', 'before_step')
-    candidate_optimizer.step()
-    _record_optimizer_step(candidate_optimizer, frame, strict_iteration, 'streaming_candidate', 'after_step')
-    candidate_optimizer.zero_grad(set_to_none=True)
+    with _native_capture_scope(True):
+        _, candidate_variables, _, candidate_fields = _native_tracking_loss(
+            candidate_params, candidate_variables, curr_data, config, dataset_name, far_depth_filter_thres,
+            frame, strict_iteration, 'streaming_candidate_render', True,
+        )
+        blocks, rotation_gradient, translation_gradient = _native_tracking_blocks(
+            candidate_fields, config['tracking']['loss_weights'], contract
+        )
+        candidate_params['cam_unnorm_rots'].grad = rotation_gradient
+        candidate_params['cam_trans'].grad = translation_gradient
+        candidate_optimizer = initialize_optimizer(candidate_params, config['tracking']['lrs'], tracking=True)
+        _record_optimizer_step(candidate_optimizer, frame, strict_iteration, 'streaming_candidate', 'before_step')
+        candidate_optimizer.step()
+        _record_optimizer_step(candidate_optimizer, frame, strict_iteration, 'streaming_candidate', 'after_step')
+        candidate_optimizer.zero_grad(set_to_none=True)
     candidate_rotation = candidate_params['cam_unnorm_rots'][..., frame].detach().clone()
     candidate_translation = candidate_params['cam_trans'][..., frame].detach().clone()
     if not bool(torch.isfinite(candidate_rotation).all().item() and torch.isfinite(candidate_translation).all().item()):
@@ -1697,7 +1752,11 @@ def get_loss(params, curr_data, variables, iter_time_idx, loss_weights, use_sil_
             "VTGaussianSLAM.get_loss.depth_silhouette",
             iter_time_idx,
         )
-        if variables.get("_native_capture") is not None and (rgb_key not in evidence or depth_key not in evidence):
+        if (
+            variables.get("_native_capture") is not None
+            and _native_capture_is_active()
+            and (rgb_key not in evidence or depth_key not in evidence)
+        ):
             raise RuntimeError("VTGaussian-SLAM native loss capture is missing a rasterizer observation")
         return loss, variables, weighted_losses, {
             "rendered_color": im,
@@ -2251,6 +2310,7 @@ def trans_normal_c2w(normal, w2c):
 
 
 def rgbd_slam(config: dict):
+    _native_reset_capture_state()
     # Print Config
     print("Loaded Config:")
     if "use_depth_loss_thres" not in config['tracking']:
@@ -2415,6 +2475,7 @@ def rgbd_slam(config: dict):
     num_gs_per_frame_ls = [params['means3D'].shape[0]]
 
     native_streaming_frame = _native_streaming_capture_frame(num_frames)
+    _native_set_capture_gate(native_streaming_frame is None)
     native_strict_pose = None
     native_tracking_initial_pose = None
     native_mapping_impact_group = None
@@ -2870,6 +2931,14 @@ def rgbd_slam(config: dict):
 
                 while True:
                     iter_start_time = time.time()
+                    capture_tracking_iteration = (
+                        native_streaming_frame is None
+                        or (
+                            (native_streaming_target or native_streaming_successor)
+                            and iter == num_iters_tracking - 1
+                        )
+                    )
+                    _native_set_capture_gate(capture_tracking_iteration)
 
                     if iter == num_iters_tracking-1:
                         visualize_tracking = config['tracking']['visualize_tracking_loss']
@@ -3325,6 +3394,7 @@ def rgbd_slam(config: dict):
                         else:
                             break
 
+                _native_set_capture_gate(native_streaming_frame is None)
                 progress_bar.close()
                 # Copy over the best candidate rotation & translation
                 with torch.no_grad():
@@ -3375,19 +3445,27 @@ def rgbd_slam(config: dict):
 
 
                 if candidate_optimizer_iteration is not None:
-                    pose_sequence = _record_pose(
-                        time_idx,
-                        candidate_optimizer_iteration,
-                        candidate_cam_unnorm_rot,
-                        candidate_cam_tran,
-                        losses,
-                        current_min_loss,
-                        do_continue_slam,
+                    pose_iteration = (
+                        candidate_optimizer_iteration if native_streaming_frame is None else iter - 1
                     )
+                    with _native_capture_scope(
+                        native_streaming_frame is None
+                        or native_streaming_target
+                        or native_streaming_successor
+                    ):
+                        pose_sequence = _record_pose(
+                            time_idx,
+                            pose_iteration,
+                            candidate_cam_unnorm_rot,
+                            candidate_cam_tran,
+                            losses,
+                            current_min_loss,
+                            do_continue_slam,
+                        )
                     if native_streaming_target:
                         native_strict_pose = {
                             'sequence': pose_sequence,
-                            'iteration': candidate_optimizer_iteration,
+                            'iteration': pose_iteration,
                             'best_loss': float(current_min_loss),
                         }
 
@@ -3650,6 +3728,11 @@ def rgbd_slam(config: dict):
                 for iter in range(num_iters_mapping):
 
                     iter_start_time = time.time()
+                    capture_mapping_iteration = (
+                        native_streaming_frame is None
+                        or (native_streaming_target and iter == num_iters_mapping - 1)
+                    )
+                    _native_set_capture_gate(capture_mapping_iteration)
                     select_one_keyframe = True 
                     if select_one_keyframe:
                         if idx_in_base_frame_set == 0:
@@ -3814,7 +3897,7 @@ def rgbd_slam(config: dict):
 
 
                     # Backprop
-                    if native_streaming_target:
+                    if native_streaming_target and capture_mapping_iteration:
                         native_mapping_impact_group = _native_capture_mapping_impact_group(
                             cat_params, cat_variables, time_idx, iter
                         )
@@ -3890,6 +3973,7 @@ def rgbd_slam(config: dict):
                     mapping_iter_time_sum += iter_end_time - iter_start_time
                     mapping_iter_time_count += 1
 
+                _native_set_capture_gate(native_streaming_frame is None)
                
                 if idx_in_base_frame_set == 0:
                     if base_frame_idx != 0:
